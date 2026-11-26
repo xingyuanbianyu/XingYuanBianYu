@@ -176,7 +176,7 @@ static const std::map<std::string, std::string>& load_include_config() {
     static std::string cached_raw = "";
     static bool has_cache = false;
 
-    std::string cfg_path = "/lib.xyt";
+    std::string cfg_path = "/data//lib.xyt";
     std::string current_raw = "";
 
     if (VFS::getInstance().get_node(cfg_path)) {
@@ -1110,13 +1110,79 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
 
     size_t global_arg_idx = 0;
 
+    // =========================================================================
+    // 🚀 新增：支持通配符的路径存在性判断（不强一致）
+    // 如果路径包含 * 或 ?，则去目录里找，有匹配项就算存在。
+    // =========================================================================
+    auto is_path_exists_with_wildcard = [](const std::string& p) -> bool {
+        std::string resolved = resolve_vfs_path_prefix(p);
+        if (resolved.find('*') == std::string::npos && resolved.find('?') == std::string::npos) {
+            return VFS::getInstance().get_node(resolved) != nullptr;
+        }
+
+        // 处理通配符匹配逻辑
+        size_t last_slash = resolved.find_last_of('/');
+        std::string dir_part = (last_slash == std::string::npos || last_slash == 0) ? "/" : resolved.substr(0, last_slash);
+        std::string pattern = (last_slash == std::string::npos) ? resolved : resolved.substr(last_slash + 1);
+        
+        auto dir_node = VFS::getInstance().get_node(dir_part);
+        if (!dir_node || !std::dynamic_pointer_cast<Directory>(dir_node)) return false;
+        
+        auto items = VFS::getInstance().list_directory(dir_part);
+        for (const auto& raw_item : items) {
+            // 去除底层可能带的脏字符 [文件] 或颜色码
+            std::string name = raw_item;
+            size_t pos = 0;
+            while ((pos = name.find("\033[", pos)) != std::string::npos) {
+                size_t end = name.find("m", pos);
+                if (end != std::string::npos) name.erase(pos, end - pos + 1);
+                else break;
+            }
+            if (name.size() > 1 && name[0] == '[') {
+                size_t space = name.find(' ');
+                if (space != std::string::npos) name = name.substr(space + 1);
+            }
+            size_t first = name.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            size_t last = name.find_last_not_of(" \t\r\n");
+            name = name.substr(first, (last - first + 1));
+            
+            if (name.empty() || name == "." || name == "..") continue;
+            
+            // 简化的通配符匹配算法
+            size_t s = 0, p_idx = 0, match = 0, starIdx = std::string::npos;
+            bool matched = false;
+            while (s < name.size()) {
+                if (p_idx < pattern.size() && (pattern[p_idx] == '?' || pattern[p_idx] == name[s])) {
+                    s++; p_idx++;
+                } else if (p_idx < pattern.size() && pattern[p_idx] == '*') {
+                    starIdx = p_idx;
+                    match = s;
+                    p_idx++;
+                } else if (starIdx != std::string::npos) {
+                    p_idx = starIdx + 1;
+                    match++;
+                    s = match;
+                } else {
+                    break;
+                }
+            }
+            while (p_idx < pattern.size() && pattern[p_idx] == '*') p_idx++;
+            if (p_idx == pattern.size() && s == name.size()) matched = true;
+            
+            if (matched) return true;
+        }
+        return false;
+    };
+
     while (std::getline(ss, raw_line)) {
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.pop_back();
 
+        // 🚀 1. 精确计算缩进（支持任意数量的空格或Tab混用）
         int indent = 0;
         size_t i = 0;
         while (i < raw_line.size() && (raw_line[i] == ' ' || raw_line[i] == '\t')) {
-            indent += (raw_line[i] == '\t') ? 4 : 1;
+            indent += (raw_line[i] == '\t') ? 4 : 1; // Tab 视为 4 个空格
             i++;
         }
         std::string line = raw_line.substr(i);
@@ -1124,6 +1190,7 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
 
         if (line.empty() || line[0] == '#' || line.rfind("//", 0) == 0) continue;
 
+        // 替换行内的 $! 参数
         {
             size_t pos = 0;
             while ((pos = line.find("$!", pos)) != std::string::npos) {
@@ -1139,11 +1206,19 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
                         line.rfind("elif(", 0) == 0 ||
                         line.rfind("elif (", 0) == 0);
 
+        // 🚀 2. 核心修复：优先处理 else / elif，防止其所属的父级 if 被提前出栈！
         if (is_else || is_elif) {
             if (ctx.if_stack.empty()) continue;
-            auto& fr = ctx.if_stack.back();
-            if (fr.indent != indent) continue;
+            
+            while (!ctx.if_stack.empty() && indent < ctx.if_stack.back().indent) {
+                ctx.if_stack.pop_back();
+            }
+            
+            if (ctx.if_stack.empty() || ctx.if_stack.back().indent != indent) {
+                continue;
+            }
 
+            auto& fr = ctx.if_stack.back();
             if (is_else) {
                 fr.branch_taken = !fr.any_taken;
                 fr.any_taken = true;
@@ -1152,10 +1227,12 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
                 if (fr.any_taken || fr.in_else) {
                     fr.branch_taken = false;
                 } else {
-                    bool result = xyn_eval_cond(line.substr(4), ctx, [](const std::string& p) {
-                        std::string resolved = resolve_vfs_path_prefix(p);
-                        return VFS::getInstance().get_node(resolved) != nullptr;
-                    });
+                    std::string cond_expr = line.substr(4);
+                    size_t f = cond_expr.find_first_not_of(" \t");
+                    if (f != std::string::npos) cond_expr = cond_expr.substr(f);
+
+                    // 🚀 使用支持通配符的存在性判断
+                    bool result = xyn_eval_cond(cond_expr, ctx, is_path_exists_with_wildcard);
                     fr.branch_taken = result;
                     if (result) fr.any_taken = true;
                 }
@@ -1163,19 +1240,22 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
             continue;
         }
 
+        // 🚀 3. 普通代码行（或者新的 if 行）：执行正常的出栈逻辑
         while (!ctx.if_stack.empty() && indent <= ctx.if_stack.back().indent) {
             ctx.if_stack.pop_back();
         }
 
+        // 处理新的 if 语句
         if (line.rfind("if ", 0) == 0 || line.rfind("if(", 0) == 0 || line.rfind("if (", 0) == 0) {
             std::string cond_expr = line.substr(2);
+            size_t f = cond_expr.find_first_not_of(" \t");
+            if (f != std::string::npos) cond_expr = cond_expr.substr(f);
+
             bool parent_ok = ctx.should_exec();
             bool result = false;
             if (parent_ok) {
-                result = xyn_eval_cond(cond_expr, ctx, [](const std::string& p) {
-                    std::string resolved = resolve_vfs_path_prefix(p);
-                    return VFS::getInstance().get_node(resolved) != nullptr;
-                });
+                // 🚀 使用支持通配符的存在性判断
+                result = xyn_eval_cond(cond_expr, ctx, is_path_exists_with_wildcard);
             }
             XynContext::IfFrame fr;
             fr.indent = indent;
@@ -1186,8 +1266,10 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
             continue;
         }
 
+        // 如果父级判定不需要执行，则跳过当前行
         if (!ctx.should_exec()) continue;
 
+        // 变量替换与解析
         line = xyn_subst_vars(line, ctx);
 
         {
@@ -1271,6 +1353,52 @@ inline void load_xyn_to_cli(const std::string& vfs_path,
             continue;
         }
 
+        // ============================================================
+        // 🚀 针对通配符的“强一致”与“不强一致”区分
+        // 1. 看到裸 * 时（不强一致）：原样保留传递给 CLI（由 CLI 做模糊匹配）。
+        // 2. 看到被 "" 包围的 * 时（强一致）：剥离双引号，并将 * 转义为 \*，
+        //    强迫底层的 get_node 去找名字里真的带星号的文件。
+        // ============================================================
+        if (line.find('"') != std::string::npos) {
+            std::string temp_line;
+            size_t pos = 0;
+            while (pos < line.size()) {
+                if (line[pos] == '"') {
+                    size_t next_q = line.find('"', pos + 1);
+                    if (next_q != std::string::npos) {
+                        std::string inner = line.substr(pos + 1, next_q - pos - 1);
+                        
+                        if (inner.find('*') != std::string::npos || inner.find('?') != std::string::npos) {
+                            // 包含通配符且被引号包裹，强一致性：转义通配符
+                            std::string escaped_inner = inner;
+                            
+                            size_t p_star = 0;
+                            while ((p_star = escaped_inner.find('*', p_star)) != std::string::npos) {
+                                escaped_inner.replace(p_star, 1, "\\*");
+                                p_star += 2;
+                            }
+                            
+                            size_t p_q = 0;
+                            while ((p_q = escaped_inner.find('?', p_q)) != std::string::npos) {
+                                escaped_inner.replace(p_q, 1, "\\?");
+                                p_q += 2;
+                            }
+                            
+                            temp_line += escaped_inner;
+                        } else {
+                            // 不含通配符，保留原样
+                            temp_line += line.substr(pos, next_q - pos + 1);
+                        }
+                        pos = next_q + 1;
+                        continue;
+                    }
+                }
+                temp_line += line[pos++];
+            }
+            line = temp_line;
+        }
+
+        // 最终交给 CLI 执行器
         cli_executor(line);
     }
 }

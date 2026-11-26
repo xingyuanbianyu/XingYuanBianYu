@@ -48,7 +48,7 @@ static bool vfs_ensure_dir(const std::string& vfs_path) {
         if (!VFS::getInstance().get_node(cur)) {
             std::string err = VFS::getInstance().create_directory(cur);
             if (!err.empty()) {
-                // 🚀 核心修复 1：如果创建失败，可能因为并发冲突（别人刚建好）。
+                // 如果创建失败，可能因为并发冲突（别人刚建好）。
                 // 必须重新查一次，只要现在存在了，就继续往下走。如果不存在，才真正返回失败。
                 if (!VFS::getInstance().get_node(cur)) {
                     std::cerr << "[IMPORT ERROR] 创建目录失败: " << cur << " (" << err << ")\n";
@@ -70,6 +70,35 @@ static void force_private_resource(const std::string& vfs_path) {
         ri.perms    = PERM_ALL;
         VFS::getInstance().set_resource_info(vfs_path, ri);
     }
+}
+
+// 🚀 辅助函数：安全读取宿主机二进制文件（避免流缓冲造成截断）
+static bool read_host_binary(const std::filesystem::path& path, std::string& out_content, std::string& out_err) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        out_err = "无法打开物理文件: " + path.string();
+        return false;
+    }
+    
+    std::streamsize file_size = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    
+    // 预分配足够内存
+    out_content.resize(file_size);
+    if (file_size > 0) {
+        if (!ifs.read(&out_content[0], file_size)) {
+            out_err = "读取物理文件失败 (可能文件损坏或中断): " + path.string();
+            return false;
+        }
+    }
+    
+    // 二次校验，确保数据在内存中没有丢失
+    if ((std::streamsize)out_content.size() != file_size) {
+        out_err = "读取文件大小不一致: " + path.string();
+        return false;
+    }
+    
+    return true;
 }
 
 std::string import_cmd(DCLState& state, const std::vector<std::string>& args) {
@@ -119,7 +148,6 @@ std::string import_cmd(DCLState& state, const std::vector<std::string>& args) {
     if (fs::is_regular_file(src_path, ec)) {
         std::string filename = src_path.filename().string();
         
-        // 🚀 防御：拦截超长文件名（通常 VFS 节点名超过 255 字节就会崩溃或静默失败）
         if (filename.length() > 200) {
             return "错误: 文件名过长 (" + std::to_string(filename.length()) + " 字节)，VFS 无法处理。请缩短文件名。";
         }
@@ -131,12 +159,12 @@ std::string import_cmd(DCLState& state, const std::vector<std::string>& args) {
              vfs_file_path += "/" + filename;
         }
 
-        std::ifstream ifs(real_host_src, std::ios::binary);
-        if (!ifs.is_open()) return "无法读取物理文件: " + real_host_src;
-        
-        std::stringstream buf;
-        buf << ifs.rdbuf();
-        std::string content = buf.str();
+        std::string content;
+        std::string read_err;
+        // 🚀 核心修复：使用绝对安全的二进制读取
+        if (!read_host_binary(src_path, content, read_err)) {
+            return "[-] " + read_err;
+        }
 
         auto existing = VFS::getInstance().get_node(vfs_file_path);
         std::string write_err;
@@ -172,21 +200,18 @@ std::string import_cmd(DCLState& state, const std::vector<std::string>& args) {
 
                 size_t slash = vfs_file_path.find_last_of('/');
                 if (slash != std::string::npos) {
-                    // 🚀 核心修复 2：必须检查目录创建是否成功，失败直接跳过该文件！
                     if (!vfs_ensure_dir(vfs_file_path.substr(0, slash))) {
                         last_err = "无法创建父目录: " + vfs_file_path.substr(0, slash);
                         skip_count++;
-                        continue; // 🚀 直接跳过，绝对不往下传错误路径
+                        continue;
                     }
                     force_private_resource(vfs_file_path.substr(0, slash));
                 }
 
-                std::ifstream ifs(entry.path(), std::ios::binary);
-                if (ifs.is_open()) {
-                    std::stringstream buf;
-                    buf << ifs.rdbuf();
-                    std::string content = buf.str();
-
+                std::string content;
+                std::string read_err;
+                // 🚀 核心修复：使用绝对安全的二进制读取
+                if (read_host_binary(entry.path(), content, read_err)) {
                     auto existing = VFS::getInstance().get_node(vfs_file_path);
                     std::string write_err;
                     if (existing) {
@@ -203,6 +228,7 @@ std::string import_cmd(DCLState& state, const std::vector<std::string>& args) {
                         file_count++;
                     }
                 } else {
+                    last_err = read_err;
                     skip_count++;
                 }
             }

@@ -3,8 +3,8 @@
 // =================================================================
 #include "../APP/include/dcl_net.h"
 #include "../DCL/include/dcl_exec.h"
-#include "../APP/include/dcl_import.h" // 🚀 引入 import 指令头文件
-#include "../APP/include/dcl_xyp4.h"   // 🚀 引入 xyp4 转换指令头文件
+#include "../APP/include/dcl_import.h"
+#include "../APP/include/dcl_xyp4.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #include <glob.h>
@@ -22,7 +22,7 @@ extern std::string g_sudo_pass;
 std::string net_cmd(const std::vector<std::string>& args);
 std::string drt_cmd(DCLState& state, const std::vector<std::string>& args);
 
-// 🚀 修复 1：前置声明改成接收 vector 的新版本，对齐 dcl_exec.h
+// 🚀 前置声明
 std::string exec_cmd(DCLState& state, const std::vector<std::string>& cmd_args,
                      std::function<void(const std::string&)> xyn_executor);
 
@@ -36,6 +36,106 @@ void load_xyn_to_cli(const std::string& vfs_path,
                      const std::function<void(const std::string&)>& cli_executor);
 
 void cli_execute_single(const std::string& cmd_line, DCLState& state, int& cli_priv);
+
+// ============================================================
+// 🚀 环境变量缓存系统
+// ============================================================
+struct EnvCommand {
+    std::string cmd;
+    bool is_host; // -D：去宿主机执行
+    bool is_exec; // -E：是一个程序，不作为变量替换
+};
+
+static std::map<std::string, EnvCommand> g_env_cache;
+static std::string g_last_xyi_content = "";
+
+static void refresh_env_cache() {
+    std::string content = VFS::getInstance().read_file("/data/cli.xyi");
+    if (content.empty() || content == g_last_xyi_content || content.rfind("错误:", 0) == 0) {
+        return;
+    }
+    
+    g_last_xyi_content = content;
+    g_env_cache.clear();
+    
+    std::stringstream ss(content);
+    std::string line;
+    
+    auto trim = [](std::string& s) {
+        size_t first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) { s.clear(); return; }
+        size_t last = s.find_last_not_of(" \t\r\n");
+        s = s.substr(first, last - first + 1);
+    };
+
+    while (std::getline(ss, line)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        trim(key); trim(val);
+        
+        if (key.empty() || val.empty() || key[0] == '#') continue;
+        
+        bool is_host = false;
+        bool is_exec = false;
+        
+        // 🚀 辅助函数：提取并移除末尾的标记 (-D 或 -E)
+        auto extract_flag = [&](const std::string& flag, bool& out_flag) {
+            size_t pos = val.rfind(flag);
+            if (pos != std::string::npos) {
+                bool tail_space = true;
+                for (size_t i = pos + flag.size(); i < val.size(); ++i) {
+                    if (val[i] != ' ' && val[i] != '\t') { tail_space = false; break; }
+                }
+                if (tail_space && (pos == 0 || val[pos-1] == ' ' || val[pos-1] == '\t')) {
+                    out_flag = true;
+                    val = val.substr(0, pos);
+                    trim(val);
+                }
+            }
+        };
+        
+        extract_flag("-E", is_exec);
+        extract_flag("-D", is_host);
+        
+        if (!val.empty()) {
+            g_env_cache[key] = {val, is_host, is_exec};
+        }
+    }
+}
+
+// 🚀 尝试将变量作为指令执行（环境变量优先级 2）
+static bool try_execute_env(const std::string& cmd_name, const std::vector<std::string>& cmd_args, DCLState& state, int& cli_priv) {
+    auto it = g_env_cache.find(cmd_name);
+    if (it == g_env_cache.end()) return false;
+
+    const auto& env_cmd = it->second;
+    std::string new_cmd = env_cmd.cmd;
+    for (const auto& arg : cmd_args) {
+        new_cmd += " " + arg;
+    }
+
+    if (env_cmd.is_host) {
+        // 走宿主机（带环境变量防找不到库）
+        std::string host_cmd = "export PATH=\"$PREFIX/bin:$PATH\"; export LD_LIBRARY_PATH=\"$PREFIX/lib:$LD_LIBRARY_PATH\"; " + new_cmd;
+        FILE* pipe = popen(host_cmd.c_str(), "r");
+        if (pipe) {
+            char buffer[256];
+            while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+                std::cout << buffer;
+            }
+            pclose(pipe);
+        } else {
+            std::cout << "错误: 无法执行宿主机命令\n";
+        }
+    } else {
+        // 走虚拟环境
+        cli_execute_single(new_cmd, state, cli_priv);
+    }
+    return true;
+}
 
 static std::vector<std::string> split_by_and(const std::string& line) {
     std::vector<std::string> segs;
@@ -53,6 +153,34 @@ static std::vector<std::string> split_by_and(const std::string& line) {
                 quote_char = c;
                 cur += c;
             } else if (c == '&' && i + 1 < line.size() && line[i + 1] == '&') {
+                segs.push_back(cur);
+                cur.clear();
+                i++;
+            } else {
+                cur += c;
+            }
+        }
+    }
+    if (!cur.empty()) segs.push_back(cur);
+    return segs;
+}
+
+static std::vector<std::string> split_by_pipe(const std::string& line) {
+    std::vector<std::string> segs;
+    std::string cur;
+    bool in_quote = false;
+    char quote_char = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (in_quote) {
+            if (c == quote_char) in_quote = false;
+            cur += c;
+        } else {
+            if (c == '"' || c == '\'') {
+                in_quote = true;
+                quote_char = c;
+                cur += c;
+            } else if (c == '|' && i + 1 < line.size() && line[i + 1] == '|') {
                 segs.push_back(cur);
                 cur.clear();
                 i++;
@@ -121,11 +249,14 @@ std::string read_password_silent(const std::string& prompt) {
     return pass;
 }
 
+// ============================================================
+// 🚀 命令分发核心（严格按优先级排列）
+// ============================================================
 void dispatch_command(const std::string& cmd_name, const std::vector<std::string>& cmd_args, DCLState& state, int& cli_priv) {
     std::function<void(const std::string&)> execute_single =
         [&state, &cli_priv](const std::string& c) { cli_execute_single(c, state, cli_priv); };
 
-    // 🚀 将 import 和 xyp4 加入已知命令列表
+    // 1. 原生内部指令
     static const std::set<std::string> known_cmds = {
         "open", "sft", "input", "sound", "player", "net", "run", "kill", "ioq", "ui", "del", "exec", "drt", "import", "xyp4"
     };
@@ -156,24 +287,24 @@ void dispatch_command(const std::string& cmd_name, const std::vector<std::string
         else if (cmd_name == "kill") { r = kill_cmd(state, cmd_args); }
         else if (cmd_name == "drt")  { r = drt_cmd(state, cmd_args); }
         else if (cmd_name == "import") { r = import_cmd(state, cmd_args); }
-        else if (cmd_name == "xyp4")   { r = xyp4_cmd(cmd_args); } // 🚀 转发给 xyp4_cmd
+        else if (cmd_name == "xyp4")   { r = xyp4_cmd(cmd_args); }
         else if (cmd_name == "ui")   { start_ui(state); return; }
-        
-        // 🚀 修复 2：直接传整个 cmd_args 数组，不再截取 cmd_args[0]
-        else if (cmd_name == "exec") { 
-            r = exec_cmd(state, cmd_args, execute_single); 
-        }
+        else if (cmd_name == "exec") { r = exec_cmd(state, cmd_args, execute_single); }
 
-        // 🚀 防泄漏机制：如果是特殊退出信号，不要打印出来污染屏幕，直接交给上层逻辑
         if (r == "__SYS_EXIT__" || r == "__FRONTEND_EXIT__") {
-            std::cout << r; // 不换行，直接吐出给截获逻辑抓取
+            std::cout << r;
         } else if (!r.empty()) {
             std::cout << r << "\n";
         }
         return;
     }
 
-    // 🚀 这里直接调用 resolve_lib_command，我们在 main_helpers.inc 里已经把它改成了从内存表极速查询
+    // 2. 环境变量
+    if (try_execute_env(cmd_name, cmd_args, state, cli_priv)) {
+        return;
+    }
+
+    // 3. 原生自定义指令 (resolve_lib_command)
     std::string lib_path;
     if (resolve_lib_command(cmd_name, lib_path)) {
         if (!VFS::getInstance().get_node(lib_path)) { std::cout << "错误: VFS 里找不到 " << lib_path << "\n"; return; }
@@ -197,6 +328,7 @@ void dispatch_command(const std::string& cmd_name, const std::vector<std::string
         return;
     }
 
+    // 4. 外部程序指令 (CommandRegistry)
     std::string prog_path = CommandRegistry::getInstance().find(cmd_name);
     if (prog_path.empty() && cmd_name.find('/') != std::string::npos) {
         if (access(cmd_name.c_str(), X_OK) == 0) prog_path = cmd_name;
@@ -219,6 +351,7 @@ void dispatch_command(const std::string& cmd_name, const std::vector<std::string
         return;
     }
 
+    // 5. 解释器
     std::string full_code = cmd_name;
     for (const auto& a : cmd_args) full_code += " " + a;
     try { execute_xy_code(full_code); } catch (...) {}
@@ -231,8 +364,59 @@ void cli_execute_single(const std::string& cmd_line, DCLState& state, int& cli_p
         return;
     }
 
+    auto pipe_segs = split_by_pipe(cmd_line);
+    if (pipe_segs.size() > 1) {
+        std::string current_input = "";
+        for (size_t i = 0; i < pipe_segs.size(); ++i) {
+            size_t first = pipe_segs[i].find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            
+            std::stringstream cout_buffer;
+            std::streambuf* old_cout = std::cout.rdbuf(cout_buffer.rdbuf());
+            
+            std::istringstream cin_stream(current_input);
+            std::streambuf* old_cin = std::cin.rdbuf(cin_stream.rdbuf());
+            
+            cli_execute_single(pipe_segs[i], state, cli_priv);
+            
+            std::cout.rdbuf(old_cout);
+            std::cin.rdbuf(old_cin);
+            
+            std::string output = cout_buffer.str();
+            
+            if (i == pipe_segs.size() - 1) {
+                std::cout << output;
+            }
+            
+            current_input = output;
+        }
+        return;
+    }
+
+    // 🚀 刷新环境变量缓存
+    refresh_env_cache();
+
     auto tokens = tokenize(cmd_line);
     if (tokens.empty()) return;
+
+    // 🚀 处理指令名称：如果第一个词带有 $，直接剥离它
+    if (tokens[0].size() > 1 && tokens[0][0] == '$') {
+        tokens[0] = tokens[0].substr(1);
+    }
+
+    // 🚀 处理参数变量替换：
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        if (tokens[i].size() > 1 && tokens[i][0] == '$') {
+            std::string var_name = tokens[i].substr(1);
+            auto it = g_env_cache.find(var_name);
+            if (it != g_env_cache.end()) {
+                // 🚀 核心修复：如果带有 -E 标记，说明是程序，不作为普通变量替换！
+                if (!it->second.is_exec) {
+                    tokens[i] = it->second.cmd; 
+                }
+            }
+        }
+    }
 
     if (is_pre_cmd(tokens[0])) {
         std::string pre_cmd = tokens[0];
@@ -276,8 +460,6 @@ void cli_execute_single(const std::string& cmd_line, DCLState& state, int& cli_p
         }
     }
 
-    // 🚀 核心修复：如果第一个词是 open 或 drt，直接透传全参数，绝不参与前后缀拆分！
-    // 这样 open /bin/lib/mpv.xyn del 或 drt disk C del 都会作为一个整体被解析
     if (tokens[0] == "open" || tokens[0] == "drt") {
         std::string cmd_name = tokens[0];
         std::vector<std::string> cmd_args(tokens.begin() + 1, tokens.end());
@@ -297,7 +479,6 @@ void cli_execute_single(const std::string& cmd_line, DCLState& state, int& cli_p
         std::string cmd_name = tokens[front_idx];
         std::vector<std::string> cmd_args;
         for (int i = 0; i < front_idx; ++i) {
-            // 🚀 核心修复：剔除引导词，防止 open /text/*.xy del 把 open 当成路径传给 del
             if (tokens[i] == "open" || tokens[i] == "sft" || tokens[i] == "input" || tokens[i] == "drt") {
                 continue; 
             }

@@ -327,6 +327,43 @@ static std::string resolve_path_prefix(const std::string& raw) {
     return raw;
 }
 
+// =========================================================================
+// 🚀 辅助函数：从文本内容中提取字段（支持 key=value 或 key: value）
+// =========================================================================
+static std::string extract_field_from_text(const std::string& content, const std::string& field) {
+    std::stringstream ss(content);
+    std::string line;
+    std::string target = trim_str(field);
+    
+    while (std::getline(ss, line)) {
+        line = trim_str(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        
+        // 查找 '=' 或 ':' 作为分隔符
+        size_t sep = std::string::npos;
+        size_t eq = line.find('=');
+        size_t colon = line.find(':');
+        if (eq != std::string::npos) sep = eq;
+        else if (colon != std::string::npos) sep = colon;
+        
+        if (sep != std::string::npos) {
+            std::string k = trim_str(line.substr(0, sep));
+            if (k == target) {
+                std::string v = trim_str(line.substr(sep + 1));
+                // 去除值两侧的引号
+                if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+                    v = v.substr(1, v.size() - 2);
+                }
+                return v;
+            }
+        } else {
+            // 纯文本行直接匹配
+            if (line == target) return "true";
+        }
+    }
+    return ""; // 未找到
+}
+
 static std::string do_query(const std::string& name, const std::vector<std::string>& extra_args) {
     bool is_direct_url = (name.rfind("http://", 0) == 0 || name.rfind("https://", 0) == 0);
     
@@ -588,7 +625,9 @@ std::string input_cmd(const std::vector<std::string>& args) {
     if (args.empty()) {
         return "全能输入工具:\n"
                "  input pid:<pattern>           (查进程)\n"
-               "  input <name>                  (获取文本直接打印)\n"
+               "  input <文件/包名>             (读本地文件或获取网络文本)\n"
+               "  input <文件> @\"<字段>\"        (从文件提取字段，若无文件则从管道提取)\n"
+               "  input @\"<字段>\"                (从管道输入提取字段)\n"
                "  input <name> open <路径>      (获取并保存)\n"
                "  input <name> open <路径> exec (获取、保存并执行)\n"
                "  input install <包名>          (从索引安装包，自动归类)\n"
@@ -615,6 +654,81 @@ std::string input_cmd(const std::vector<std::string>& args) {
         return install_package(args[1]);
     }
 
+    // ============================================================
+    // 🚀 解析字段提取语法
+    // ============================================================
+    std::string target_file = "";
+    std::string target_field = "";
+    bool has_field = false;
+    std::vector<std::string> extra_args;
+
+    for (const auto& a : args) {
+        if (!a.empty() && a[0] == '@') {
+            has_field = true;
+            target_field = a.substr(1);
+            // 处理两侧带引号的情况（如 @"root"）
+            if (target_field.size() >= 2 && target_field.front() == '"' && target_field.back() == '"') {
+                target_field = target_field.substr(1, target_field.size() - 2);
+            } else if (target_field.size() >= 2 && target_field.front() == '\'' && target_field.back() == '\'') {
+                target_field = target_field.substr(1, target_field.size() - 2);
+            }
+        } else if (!has_field && target_file.empty()) {
+            target_file = a; // 提取出第一个非 @ 参数作为目标文件
+        } else {
+            extra_args.push_back(a);
+        }
+    }
+
+    // --- 情况 1：包含字段提取语法 ---
+    if (has_field) {
+        std::string content = "";
+        // 1.1 优先查文件
+        if (!target_file.empty()) {
+            std::string vfs_path = VFS::getInstance().normalize_path(resolve_path_prefix(target_file));
+            if (VFS::getInstance().get_node(vfs_path)) {
+                content = VFS::getInstance().read_file(vfs_path);
+            } else {
+                read_host_file(target_file, content);
+            }
+        }
+        
+        std::string val = "";
+        if (!content.empty()) {
+            val = extract_field_from_text(content, target_field);
+        }
+        
+        // 1.2 如果没有文件或文件里没找到，从管道 (std::cin) 读取
+        if (val.empty()) {
+            std::string std_in_content = "";
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                std_in_content += line + "\n";
+            }
+            if (!std_in_content.empty()) {
+                val = extract_field_from_text(std_in_content, target_field);
+            }
+        }
+        
+        if (val.empty()) return "未找到字段: " + target_field;
+        return val;
+    }
+
+    // --- 情况 2：单文件读取（如果本地存在，就直接读取返回） ---
+    if (!target_file.empty()) {
+        std::string vfs_path = VFS::getInstance().normalize_path(resolve_path_prefix(target_file));
+        if (VFS::getInstance().get_node(vfs_path)) {
+            auto node = VFS::getInstance().get_node(vfs_path);
+            if (!std::dynamic_pointer_cast<Directory>(node)) {
+                return VFS::getInstance().read_file(vfs_path);
+            }
+        }
+        std::string content;
+        if (read_host_file(target_file, content)) {
+            return content;
+        }
+    }
+
+    // --- 情况 3：兜底走网络获取逻辑 (保持原有行为) ---
     std::string name = args[0];
     std::vector<std::string> extra;
     for (size_t i = 1; i < args.size(); ++i) extra.push_back(args[i]);
