@@ -5,6 +5,7 @@
 #include "../DCL/include/dcl_exec.h"
 #include "../APP/include/dcl_import.h"
 #include "../APP/include/dcl_xyp4.h"
+#include "../APP/include/dcl_db.h" // 🚀 引入数据库头文件
 #include <sys/wait.h>
 #include <unistd.h>
 #include <glob.h>
@@ -81,7 +82,6 @@ static void refresh_env_cache() {
         bool is_host = false;
         bool is_exec = false;
         
-        // 🚀 辅助函数：提取并移除末尾的标记 (-D 或 -E)
         auto extract_flag = [&](const std::string& flag, bool& out_flag) {
             size_t pos = val.rfind(flag);
             if (pos != std::string::npos) {
@@ -106,7 +106,6 @@ static void refresh_env_cache() {
     }
 }
 
-// 🚀 尝试将变量作为指令执行（环境变量优先级 2）
 static bool try_execute_env(const std::string& cmd_name, const std::vector<std::string>& cmd_args, DCLState& state, int& cli_priv) {
     auto it = g_env_cache.find(cmd_name);
     if (it == g_env_cache.end()) return false;
@@ -118,20 +117,12 @@ static bool try_execute_env(const std::string& cmd_name, const std::vector<std::
     }
 
     if (env_cmd.is_host) {
-        // 走宿主机（带环境变量防找不到库）
         std::string host_cmd = "export PATH=\"$PREFIX/bin:$PATH\"; export LD_LIBRARY_PATH=\"$PREFIX/lib:$LD_LIBRARY_PATH\"; " + new_cmd;
-        FILE* pipe = popen(host_cmd.c_str(), "r");
-        if (pipe) {
-            char buffer[256];
-            while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
-                std::cout << buffer;
-            }
-            pclose(pipe);
-        } else {
+        int ret = system(host_cmd.c_str());
+        if (ret == -1) {
             std::cout << "错误: 无法执行宿主机命令\n";
         }
     } else {
-        // 走虚拟环境
         cli_execute_single(new_cmd, state, cli_priv);
     }
     return true;
@@ -253,6 +244,53 @@ std::string read_password_silent(const std::string& prompt) {
 // 🚀 命令分发核心（严格按优先级排列）
 // ============================================================
 void dispatch_command(const std::string& cmd_name, const std::vector<std::string>& cmd_args, DCLState& state, int& cli_priv) {
+    // 🚀 数据库统一入口拦截 (优先级最高)
+    if (cmd_name == "db") {
+        if (cmd_args.empty()) {
+            std::cout << "星缘数据库 (XYDB) 用法:\n"
+                      << "  db create <a/b/c/d/e/f> [文件名]  (创建数据库)\n"
+                      << "  db exec   <a/b/c/d/e/f> [文件名]  (启动服务并连接)\n"
+                      << "  db read   <ip:port> <关键字>      (查询数据)\n"
+                      << "  db write  <ip:port> <key> <value> (写入数据)\n"
+                      << "  db del    <ip:port> <关键字>      (模糊删除)\n"
+                      << "  db exit   <ip:port>               (断开连接)\n";
+            return;
+        }
+        std::string sub = cmd_args[0];
+        std::vector<std::string> sub_args(cmd_args.begin() + 1, cmd_args.end());
+        
+        if (sub == "create") { std::cout << db_create_cmd(sub_args) << "\n"; return; }
+        if (sub == "exec")   { std::cout << db_exec_cmd(sub_args) << "\n"; return; }
+        if (sub == "read")   { std::cout << db_read_cmd(sub_args) << "\n"; return; }
+        if (sub == "write")  { std::cout << db_write_cmd(sub_args) << "\n"; return; }
+        if (sub == "del")    { std::cout << db_del_cmd(sub_args) << "\n"; return; }
+        if (sub == "exit")   { std::cout << db_exit_cmd(sub_args) << "\n"; return; }
+        
+        std::cout << "错误: 未知的 db 子命令 '" << sub << "'\n";
+        return;
+    }
+
+    // 🚀 兼容单命令直接调用（如 `create`、`read` 等）
+    if (cmd_name == "create") { std::cout << db_create_cmd(cmd_args) << "\n"; return; }
+    if (cmd_name == "read")   { std::cout << db_read_cmd(cmd_args) << "\n"; return; }
+    if (cmd_name == "write")  { std::cout << db_write_cmd(cmd_args) << "\n"; return; }
+    
+    if (cmd_name == "exec") {
+        if (!cmd_args.empty() && cmd_args[0].size() == 1 && std::string("abcdef").find(cmd_args[0]) != std::string::npos) {
+            std::cout << db_exec_cmd(cmd_args) << "\n"; return;
+        }
+    }
+    if (cmd_name == "del") {
+        if (!cmd_args.empty() && cmd_args[0].find(":") != std::string::npos) {
+            std::cout << db_del_cmd(cmd_args) << "\n"; return;
+        }
+    }
+    if (cmd_name == "exit") {
+        if (!cmd_args.empty() && cmd_args[0].find(":") != std::string::npos) {
+            std::cout << db_exit_cmd(cmd_args) << "\n"; return;
+        }
+    }
+
     std::function<void(const std::string&)> execute_single =
         [&state, &cli_priv](const std::string& c) { cli_execute_single(c, state, cli_priv); };
 
@@ -334,20 +372,11 @@ void dispatch_command(const std::string& cmd_name, const std::vector<std::string
         if (access(cmd_name.c_str(), X_OK) == 0) prog_path = cmd_name;
     }
     if (!prog_path.empty()) {
-        std::vector<std::string> expanded;
-        expanded.push_back(prog_path);
-        for (const auto& a : cmd_args) expanded.push_back(a);
-        std::vector<char*> argv_c;
-        for (auto& a : expanded) argv_c.push_back(const_cast<char*>(a.c_str()));
-        argv_c.push_back(nullptr);
-
-        pid_t pid = fork();
-        if (pid == 0) {
-            execv(prog_path.c_str(), argv_c.data());
-            _exit(127);
-        } else if (pid > 0) {
-            int status = 0; waitpid(pid, &status, 0);
+        std::string full_cmd = "\"" + prog_path + "\"";
+        for (const auto& a : cmd_args) {
+            full_cmd += " \"" + a + "\"";
         }
+        system(full_cmd.c_str());
         return;
     }
 
@@ -393,24 +422,20 @@ void cli_execute_single(const std::string& cmd_line, DCLState& state, int& cli_p
         return;
     }
 
-    // 🚀 刷新环境变量缓存
     refresh_env_cache();
 
     auto tokens = tokenize(cmd_line);
     if (tokens.empty()) return;
 
-    // 🚀 处理指令名称：如果第一个词带有 $，直接剥离它
     if (tokens[0].size() > 1 && tokens[0][0] == '$') {
         tokens[0] = tokens[0].substr(1);
     }
 
-    // 🚀 处理参数变量替换：
     for (size_t i = 1; i < tokens.size(); ++i) {
         if (tokens[i].size() > 1 && tokens[i][0] == '$') {
             std::string var_name = tokens[i].substr(1);
             auto it = g_env_cache.find(var_name);
             if (it != g_env_cache.end()) {
-                // 🚀 核心修复：如果带有 -E 标记，说明是程序，不作为普通变量替换！
                 if (!it->second.is_exec) {
                     tokens[i] = it->second.cmd; 
                 }

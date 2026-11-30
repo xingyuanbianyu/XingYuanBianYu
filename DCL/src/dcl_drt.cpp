@@ -105,8 +105,8 @@ static std::string strip_color(const std::string& s) {
 }
 
 static std::string user_config_path(const UserAccount& u) {
-    if (u.role == UserRole::R3_SYS_ADMIN) return "/usr/R3.xyi";
-    return "/usr/" + u.name + ".xyi";
+    if (u.role == UserRole::R3_SYS_ADMIN) return "/usr/ini/R3.xyi";
+    return "/usr/ini/" + u.name + ".xyi";
 }
 
 static std::string role_to_perm_type(UserRole r) {
@@ -331,6 +331,9 @@ static std::string drt_usage() {
         "  drt <盘名> -T                            挂载虚拟硬盘\n"
         "  drt <盘名> -F                            卸载虚拟硬盘\n"
         "  drt img                                  列出所有已挂载的虚拟硬盘\n"
+        "  drt env                                  查看环境变量配置 (需 R0)\n"
+        "  drt env add <变量名> <命令> [标志]       添加/修改环境变量 (需 R0)\n"
+        "  drt env del <变量名>                     删除环境变量 (需 R0)\n"
         "======================================\n";
 }
 
@@ -389,7 +392,7 @@ static std::string drt_create(const std::string& raw_name, const std::string& si
     info.name = name; info.path = disk_path; info.size_mb = size_mb; info.mounted = false;
     g_virtual_disks[name] = info;
 
-    return "[+] 虚拟硬盘 '" + name + "' 已创建，容量 " + std::to_string(size_mb) + " MB";
+    return "";
 }
 
 // ============================================================
@@ -797,6 +800,82 @@ static std::string drt_disk_extend(const std::string& label) {
     return "[-] 错误: 找不到该分区。";
 }
 
+// ============================================================
+// 🚀 7. 环境变量配置管理 (仅限 R0 权限)
+// ============================================================
+static std::string drt_env_cmd(const std::vector<std::string>& args) {
+    std::string path = "/data/cli.xyi";
+    std::string content = VFS::getInstance().read_file(path);
+    if (content.rfind("错误:", 0) == 0) content = "";
+
+    // 1. 查看当前配置
+    if (args.size() == 1) {
+        return "========== /data/cli.xyi ==========\n" + (content.empty() ? "(文件为空)\n" : content);
+    }
+
+    auto trim = [](std::string& s) {
+        size_t first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) { s.clear(); return; }
+        size_t last = s.find_last_not_of(" \t\r\n");
+        s = s.substr(first, last - first + 1);
+    };
+
+    // 2. 删除变量
+    if (args[1] == "del" || args[1] == "remove") {
+        if (args.size() < 3) return "用法: drt env del <变量名>";
+        std::string key = args[2];
+        std::stringstream ss(content);
+        std::string line, new_content;
+        bool found = false;
+        while (std::getline(ss, line)) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                std::string k = line.substr(0, eq);
+                trim(k);
+                if (k == key) {
+                    found = true;
+                    continue; // 跳过该行，即删除
+                }
+            }
+            new_content += line + "\n";
+        }
+        if (!found) return "[-] 未找到变量: " + key;
+        VFS::getInstance().write_file(path, new_content);
+        return "[+] 已成功删除环境变量: " + key;
+    }
+
+    // 3. 添加或修改变量
+    if (args[1] == "add" || args[1] == "set") {
+        if (args.size() < 4) return "用法: drt env add <变量名> <命令> [可选标志 -D/-E]";
+        std::string key = args[2];
+        std::string val = args[3];
+        for (size_t i = 4; i < args.size(); ++i) val += " " + args[i];
+
+        std::stringstream ss(content);
+        std::string line, new_content;
+        bool found = false;
+        while (std::getline(ss, line)) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                std::string k = line.substr(0, eq);
+                trim(k);
+                if (k == key) {
+                    new_content += key + " = " + val + "\n"; // 覆盖原有行
+                    found = true;
+                    continue;
+                }
+            }
+            new_content += line + "\n";
+        }
+        if (!found) {
+            new_content += key + " = " + val + "\n"; // 追加到末尾
+        }
+        VFS::getInstance().write_file(path, new_content);
+        return "[+] 已成功设置环境变量: " + key + " = " + val;
+    }
+    
+    return "[-] 未知 env 操作。用法: drt env [add/del] <变量名> ...";
+}
 
 // ============================================================
 // 挂载（🚀 终极防卡死超时版 + 重建 inode 位图 + 挂载点上户口）
@@ -903,7 +982,7 @@ static std::string drt_mount(const std::string& raw_name) {
     log << "6. 挂载流程全部完成！" << std::endl;
     log.close();
 
-    return "[+] 虚拟硬盘 '" + name + "' 已挂载到 " + mount_point;
+    return "";
 }
 
 static std::string drt_unmount(const std::string& raw_name) {
@@ -926,7 +1005,7 @@ static std::string drt_unmount(const std::string& raw_name) {
         info.driver.reset();
     }
     info.mounted = false;
-    return "[+] 虚拟硬盘 '" + name + "' 已卸载。";
+    return "";
 }
 
 static std::string drt_list_mounted() {
@@ -1007,6 +1086,15 @@ std::string drt_cmd(DCLState& state, const std::vector<std::string>& args) {
     (void)state;
 
     if (args.empty()) return drt_usage();
+
+    // 🚀 核心拦截：处理 env 指令并强制要求 R0 权限
+    if (args[0] == "env" || args[0] == "cli") {
+        if (VFS::getInstance().get_role() != UserRole::R0_ULTIMATE) {
+            return "[-] 权限不足: 只有 R0 级别可以修改 /data/cli.xyi 配置文件。\n"
+                   "    如果你拥有管理员密码，请使用: xyby drt env ...";
+        }
+        return drt_env_cmd(args);
+    }
 
     if (args[0] == "user") {
         std::vector<std::string> sub(args.begin() + 1, args.end());

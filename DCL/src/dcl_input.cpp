@@ -125,9 +125,6 @@ static bool xy_protocol_fetch(const std::string& url, const std::string& dest) {
     return ofs.good();
 }
 
-// ============================================================
-// 🚀 核心净化：通杀 http 和 https，彻底删掉 curl/wget！
-// ============================================================
 static bool traditional_download(const std::string& url, const std::string& dest) {
     if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
         std::string err = http_download(url, dest);
@@ -328,40 +325,89 @@ static std::string resolve_path_prefix(const std::string& raw) {
 }
 
 // =========================================================================
-// 🚀 辅助函数：从文本内容中提取字段（支持 key=value 或 key: value）
+// 🚀 辅助函数：剥除所有 ANSI 颜色码
 // =========================================================================
-static std::string extract_field_from_text(const std::string& content, const std::string& field) {
+static std::string strip_ansi(const std::string& s) {
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {
+            size_t j = i + 2;
+            while (j < s.size() && s[j] != 'm') j++;
+            if (j < s.size()) j++;
+            i = j;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+// =========================================================================
+// 🚀 辅助函数：高亮目标，其余剥色变普通
+// =========================================================================
+static std::string highlight_field_in_text(const std::string& content, const std::string& field) {
     std::stringstream ss(content);
     std::string line;
     std::string target = trim_str(field);
+    std::string result = "";
     
     while (std::getline(ss, line)) {
-        line = trim_str(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        // 1. 先剥离原始的所有颜色，让非目标内容变成普通白板
+        std::string clean_line = strip_ansi(line);
         
-        // 查找 '=' 或 ':' 作为分隔符
+        if (target.empty()) {
+            // 目标为空，整行保持普通输出
+            result += clean_line + "\n";
+            continue;
+        }
+        
+        // 2. 优先按照 key=value 或 key:value 查找（针对配置文件）
         size_t sep = std::string::npos;
-        size_t eq = line.find('=');
-        size_t colon = line.find(':');
+        size_t eq = clean_line.find('=');
+        size_t colon = clean_line.find(':');
         if (eq != std::string::npos) sep = eq;
         else if (colon != std::string::npos) sep = colon;
         
         if (sep != std::string::npos) {
-            std::string k = trim_str(line.substr(0, sep));
+            std::string k = trim_str(clean_line.substr(0, sep));
             if (k == target) {
-                std::string v = trim_str(line.substr(sep + 1));
+                std::string v = trim_str(clean_line.substr(sep + 1));
                 // 去除值两侧的引号
                 if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
                     v = v.substr(1, v.size() - 2);
                 }
-                return v;
+                // 将 key 保留，value 渲染为高亮紫色
+                result += clean_line.substr(0, sep + 1) + " \033[1;35m" + v + "\033[0m\n";
+                continue;
             }
-        } else {
-            // 纯文本行直接匹配
-            if (line == target) return "true";
         }
+        
+        // 3. 如果没有匹配到 key=value，则进行全文子串匹配（针对 ls 等列表输出）
+        std::string replaced = "";
+        size_t start = 0;
+        bool sub_found = false;
+        while (true) {
+            size_t pos = clean_line.find(target, start);
+            if (pos == std::string::npos) {
+                replaced += clean_line.substr(start);
+                break;
+            }
+            replaced += clean_line.substr(start, pos - start);
+            replaced += "\033[1;35m" + target + "\033[0m"; // 高亮匹配到的子串
+            start = pos + target.length();
+            sub_found = true;
+        }
+        
+        result += replaced + "\n";
     }
-    return ""; // 未找到
+    
+    // 处理原文本结尾没有换行的情况
+    if (!content.empty() && content.back() != '\n' && !result.empty() && result.back() == '\n') {
+        result.pop_back();
+    }
+    
+    return result;
 }
 
 static std::string do_query(const std::string& name, const std::vector<std::string>& extra_args) {
@@ -626,8 +672,8 @@ std::string input_cmd(const std::vector<std::string>& args) {
         return "全能输入工具:\n"
                "  input pid:<pattern>           (查进程)\n"
                "  input <文件/包名>             (读本地文件或获取网络文本)\n"
-               "  input <文件> @\"<字段>\"        (从文件提取字段，若无文件则从管道提取)\n"
-               "  input @\"<字段>\"                (从管道输入提取字段)\n"
+               "  input <文件> @\"<字段>\"        (从文件提取字段高亮，若无文件则从管道提取)\n"
+               "  input @\"<字段>\"                (从管道输入提取字段高亮)\n"
                "  input <name> open <路径>      (获取并保存)\n"
                "  input <name> open <路径> exec (获取、保存并执行)\n"
                "  input install <包名>          (从索引安装包，自动归类)\n"
@@ -666,7 +712,7 @@ std::string input_cmd(const std::vector<std::string>& args) {
         if (!a.empty() && a[0] == '@') {
             has_field = true;
             target_field = a.substr(1);
-            // 处理两侧带引号的情况（如 @"root"）
+            // 处理两侧带引号的情况（如 @"root" 或 @""）
             if (target_field.size() >= 2 && target_field.front() == '"' && target_field.back() == '"') {
                 target_field = target_field.substr(1, target_field.size() - 2);
             } else if (target_field.size() >= 2 && target_field.front() == '\'' && target_field.back() == '\'') {
@@ -692,25 +738,20 @@ std::string input_cmd(const std::vector<std::string>& args) {
             }
         }
         
-        std::string val = "";
-        if (!content.empty()) {
-            val = extract_field_from_text(content, target_field);
-        }
-        
-        // 1.2 如果没有文件或文件里没找到，从管道 (std::cin) 读取
-        if (val.empty()) {
-            std::string std_in_content = "";
+        // 1.2 如果没有文件或文件为空，从管道 (std::cin) 读取
+        if (content.empty()) {
             std::string line;
             while (std::getline(std::cin, line)) {
-                std_in_content += line + "\n";
-            }
-            if (!std_in_content.empty()) {
-                val = extract_field_from_text(std_in_content, target_field);
+                content += line + "\n";
             }
         }
         
-        if (val.empty()) return "未找到字段: " + target_field;
-        return val;
+        if (content.empty()) {
+            return target_file.empty() ? "无管道输入内容" : "文件内容为空或无管道输入";
+        }
+
+        // 1.3 渲染高亮并返回全文
+        return highlight_field_in_text(content, target_field);
     }
 
     // --- 情况 2：单文件读取（如果本地存在，就直接读取返回） ---

@@ -268,8 +268,8 @@ int main(int argc, char* argv[]) {
                 "/home", "/bin", "/lib", "/xyby", "/usr", "/dev", 
                 "/data", "/config", "/iso", "/test", "/text", "/input", 
                 "/ast", "/ppt", "/ls", "/vm", "/tmp", "/temp",
-                "/bin/usr", "/bin/lib", "/lib/lib", 
-                "/xyby/data", "/xyby/config", "/xyby/repo"
+                "/bin/usr", "/bin/lib", "/lib/lib", "/xyby/lib", "/usr/ini", "/usr/lib"
+                "/xyby/data", "/xyby/config", "/xyby/repo", "/xyby/bin"
             };
 
             for (const auto& dir : sys_dirs) {
